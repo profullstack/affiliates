@@ -1,0 +1,111 @@
+# Publish an explicitly bumped version only after the existing CI gates pass.
+# Re-running is safe: an already published version is skipped.
+name: npm publish
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - package.json
+  pull_request:
+    paths:
+      - .github/workflows/publish.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: x
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      AFFILIATES_TEST_PG_URL: postgres://postgres:x@127.0.0.1:5432/postgres
+      AFFILIATES_TEST_POSTGREST_URL: http://127.0.0.1:3000
+      AFFILIATES_TEST_POSTGREST_JWT_SECRET: ci-only-secret-ci-only-secret-0123456789
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run typecheck
+      - name: PostgREST (what supabase-js talks to)
+        run: |
+          node --experimental-strip-types --no-warnings test/setup-postgrest.ts
+          docker run -d --name postgrest --network host \
+            -e PGRST_DB_URI=postgres://authenticator:auth@127.0.0.1:5432/postgres \
+            -e PGRST_DB_SCHEMAS=public -e PGRST_DB_ANON_ROLE=anon \
+            -e PGRST_JWT_SECRET=$AFFILIATES_TEST_POSTGREST_JWT_SECRET -e PGRST_SERVER_PORT=3000 \
+            postgrest/postgrest:v14.17
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:3000/ >/dev/null && break; sleep 1; done
+          curl -fsS http://127.0.0.1:3000/ >/dev/null
+      - run: npm test
+      - run: npm run build
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Skip if this version is already published
+        id: published
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync, appendFileSync } from 'node:fs'
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+          if (pkg.name !== '@profullstack/affiliates' || pkg.private || !pkg.version) {
+            throw new Error('Expected a public @profullstack/affiliates package with a version')
+          }
+          const url = 'https://registry.npmjs.org/' + encodeURIComponent(pkg.name) + '/' + encodeURIComponent(pkg.version)
+          const response = await fetch(url)
+          if (response.status !== 404 && !response.ok) throw new Error('npm registry lookup failed: ' + response.status)
+          if (response.ok) {
+            const published = await response.json()
+            if (published.name !== pkg.name || published.version !== pkg.version) throw new Error('Unexpected npm metadata')
+          }
+          appendFileSync(process.env.GITHUB_OUTPUT, 'already=' + response.ok + '\n')
+          JS
+      - name: Install
+        if: steps.published.outputs.already == 'false'
+        run: npm ci
+      - name: Build
+        if: steps.published.outputs.already == 'false'
+        run: npm run build
+      - name: Publish
+        if: steps.published.outputs.already == 'false'
+        run: npm publish --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Confirm registry publication
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          for _ in $(seq 1 36); do
+            if [ "$(npm view "@profullstack/affiliates@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+              echo "@profullstack/affiliates@$VERSION is on the registry"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Registry does not report @profullstack/affiliates@$VERSION"
+          exit 1
